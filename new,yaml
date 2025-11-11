@@ -1,0 +1,263 @@
+# ServiceAccount with IRSA annotation placeholder
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: auto-scale-genie
+  namespace: kube-system
+  labels:
+    app: auto-scale-genie
+  annotations:
+    # Replace with your real IAM role ARN for IRSA (EKS)
+    eks.amazonaws.com/role-arn: AAA
+---
+# ClusterRole with necessary permissions (rbac v1)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: auto-scale-genie
+  labels:
+    app: auto-scale-genie
+rules:
+  - apiGroups: [""]
+    resources: ["events","endpoints"]
+    verbs: ["create","patch"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    resourceNames: ["auto-scale-genie"]
+    verbs: ["get","update"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["watch","list","get","update"]
+  - apiGroups: [""]
+    resources: ["pods","services","replicationcontrollers","persistentvolumeclaims","persistentvolumes"]
+    verbs: ["watch","list","get"]
+  - apiGroups: ["extensions","apps"]
+    resources: ["replicasets","daemonsets","statefulsets"]
+    verbs: ["watch","list","get"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["watch","list","get"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["watch","list","get"]
+---
+# Role for namespace-scoped configmaps
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: auto-scale-genie
+  namespace: kube-system
+  labels:
+    app: auto-scale-genie
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["auto-scale-genie-config"]
+    verbs: ["delete","get","update"]
+---
+# Bindings
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: auto-scale-genie
+  labels:
+    app: auto-scale-genie
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: auto-scale-genie
+subjects:
+  - kind: ServiceAccount
+    name: auto-scale-genie
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: auto-scale-genie
+  namespace: kube-system
+  labels:
+    app: auto-scale-genie
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: auto-scale-genie
+subjects:
+  - kind: ServiceAccount
+    name: auto-scale-genie
+    namespace: kube-system
+---
+# ConfigMap to hold autoscaler tuning and node-group mapping
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auto-scale-genie-config
+  namespace: kube-system
+data:
+  # Easily tweakable flags that your deployment can mount or consume
+  MIN_NODES: "2"
+  MAX_NODES: "5"
+  NODE_GROUP: "terraform-eks-demo"
+  SCALE_DOWN_DELAY: "2m"
+  SCALE_FROM_ZERO: "true"    # novel: explicit support/toggle for scale-from-zero behavior
+  SCALE_UP_EXPERIMENTAL: "true"
+---
+# Service to expose metrics for Prometheus scraping
+apiVersion: v1
+kind: Service
+metadata:
+  name: auto-scale-genie-metrics
+  namespace: kube-system
+  labels:
+    app: auto-scale-genie
+spec:
+  selector:
+    app: auto-scale-genie
+  ports:
+    - name: metrics
+      port: 8085
+      targetPort: 8085
+  type: ClusterIP
+---
+# PodDisruptionBudget to reduce risk during node maintenances
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: auto-scale-genie-pdb
+  namespace: kube-system
+  labels:
+    app: auto-scale-genie
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: auto-scale-genie
+---
+# Deployment (apps/v1) with liveness/readiness, sidecar, and resource constraints
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auto-scale-genie
+  namespace: kube-system
+  labels:
+    app: auto-scale-genie
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auto-scale-genie
+  template:
+    metadata:
+      labels:
+        app: auto-scale-genie
+    spec:
+      serviceAccountName: auto-scale-genie
+      # tolerations so the autoscaler can run on control-plane-like nodes if needed
+      tolerations:
+        - key: "node-role.kubernetes.io/master"
+          effect: "NoSchedule"
+          operator: "Exists"
+      containers:
+        - name: auto-scale-genie
+          image: k8s.gcr.io/cluster-autoscaler:v1.2.2
+          imagePullPolicy: Always
+          command:
+            - ./cluster-autoscaler
+            - --v=4
+            - --stderrthreshold=info
+            - --cloud-provider=aws
+            - --nodes=$(MIN_NODES):$(MAX_NODES):$(NODE_GROUP)
+            - --scale-down-delay-after-add=$(SCALE_DOWN_DELAY)
+            - --skip-nodes-with-local-storage=false
+            - --skip-nodes-with-system-pods=false
+            - --expander=least-waste
+            - --balance-similar-node-groups
+            - --scale-from-zero=$(SCALE_FROM_ZERO)
+          env:
+            - name: AWS_REGION
+              value: us-east-1
+            - name: MIN_NODES
+              valueFrom:
+                configMapKeyRef:
+                  name: auto-scale-genie-config
+                  key: MIN_NODES
+            - name: MAX_NODES
+              valueFrom:
+                configMapKeyRef:
+                  name: auto-scale-genie-config
+                  key: MAX_NODES
+            - name: NODE_GROUP
+              valueFrom:
+                configMapKeyRef:
+                  name: auto-scale-genie-config
+                  key: NODE_GROUP
+            - name: SCALE_DOWN_DELAY
+              valueFrom:
+                configMapKeyRef:
+                  name: auto-scale-genie-config
+                  key: SCALE_DOWN_DELAY
+            - name: SCALE_FROM_ZERO
+              valueFrom:
+                configMapKeyRef:
+                  name: auto-scale-genie-config
+                  key: SCALE_FROM_ZERO
+          resources:
+            requests:
+              cpu: 100m
+              memory: 200Mi
+            limits:
+              cpu: 200m
+              memory: 400Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8085
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8085
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: ssl-certs
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              readOnly: true
+        # Sidecar: simple metrics forwarder (placeholder image). Use to transform/forward metrics.
+        - name: metrics-forwarder
+          image: public.ecr.aws/your-repo/metrics-forwarder:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: FORWARDER_ENDPOINT
+              value: https://metrics-collector.example.com/ingest
+            - name: SOURCE_METRICS_PORT
+              value: "8085"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 100Mi
+            limits:
+              cpu: 100m
+              memory: 200Mi
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8086
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: ssl-certs
+          hostPath:
+            path: "/etc/ssl/certs/ca-bundle.crt"
